@@ -146,9 +146,77 @@ matter in practice once batch size or context length grows large enough that
 legacy's linear memory growth becomes the actual bottleneck (or OOMs), while
 paged's stays flat.
 
+## Result 5: pushing batch size to find the crossover point
+
+Also on CPU: with the vectorization applied, paged and legacy are essentially
+**tied** (18.0 vs 18.1 tok/s avg, config-by-config within noise). This confirms
+the GPU-specific explanation above — the extra gather/mask-construction work in
+the paged path only costs real time on GPU, where each of those ops pays a fixed
+CUDA kernel-launch dispatch tax. On CPU there's no such per-op device-dispatch
+overhead, so a scattered-then-gathered read costs about the same as a contiguous
+slice.
+
+Followed up on the "at batch <= 4, paged can only lose" claim by pushing batch
+size much higher on GPU (RTX 2000 Ada), using `benchmarks/benchmark_comparison.py`'s
+`run_benchmark()` directly with a custom script, since the built-in benchmark
+silently caps prompts at 8 (`PROMPTS[type][:batch_size]`).
+
+**Caveat first:** `LLMEngine` defaults to `enable_prefix_caching=True`, and it's
+never overridden in the benchmark. Prefix caching only applies to the paged
+backend (block-level sharing has no legacy equivalent), so extending the prompt
+list by cycling through the same 8 base prompts would have given paged free
+prefill cache hits at batch >= 16 that legacy structurally can't benefit from —
+an unfair comparison. Reran with genuinely unique prompts (each duplicate suffixed
+with a variant tag) to control for this. Both backends' numbers shifted by a
+similar relative amount between the two runs (legacy improved ~10-15% too, despite
+having no caching mechanism to benefit from), pointing to ordinary run-to-run
+variance rather than a caching artifact — the qualitative conclusions below are
+consistent across both runs.
+
+**Throughput (unique prompts, batch=20 max_tokens, "short" prompts):**
+
+| batch | paged tok/s | legacy tok/s | legacy/paged |
+|---|---|---|---|
+| 8 | 105.5 | 152.6 | 1.45x |
+| 16 | 162.3 | 233.2 | 1.44x |
+| 32 | 199.4 | 285.1 | 1.43x |
+| 48 | 210.8 | **OOM** | — |
+| 64 | 219.0 | — (can't run) | — |
+
+The throughput gap does **not** close as batch size grows — it stays essentially
+flat at ~1.43-1.45x all the way from batch=8 to batch=32, the largest batch where
+both backends could run. So the original claim holds, and holds broadly: legacy
+is consistently faster per-token whenever both backends can complete the
+workload at all, regardless of batch size.
+
+**Where paged actually wins:** legacy hit CUDA OOM at batch=48 (a rerun of the same
+sweep with duplicated prompts OOM'd at batch=64 instead — the exact crossover
+point has some run-to-run variance from allocator fragmentation, but it's
+consistently somewhere in the 48-64 range on this 16GB card). Paged ran cleanly
+through batch=96 in a separate run, its memory pool staying essentially flat
+(~4.9-6.4GB depending on the block pool's fixed sizing for that run) the entire
+time, nowhere near the 16GB ceiling.
+
+This is the real-world payoff PagedAttention is built for: not raw per-request
+speed, but being the *only* backend able to serve a given batch size at all once
+you scale far enough. On this hardware, legacy simply cannot serve a 64-request
+batch; paged serves it at 219 tok/s. In a production serving scenario (many
+concurrent requests), that's a hard availability difference, not just a
+throughput number — legacy falls over completely rather than degrading
+gracefully, while paged keeps running with memory to spare.
+
+## Summary
+
+| Question | Answer |
+|---|---|
+| Does GPU beat CPU? | Yes, ~4x for HF and legacy backends |
+| Why is HF faster than nano-vllm outright? | Separate, mature code path — expected, not a bug |
+| Why was paged slower than legacy on GPU? | Per-token Python loop in the KV gather/write, GPU-kernel-launch-overhead-bound (fixed: fork PR #1, ~1.9x improvement) |
+| Does paged ever win on throughput? | Not within either backend's working memory range — legacy is ~1.4-1.5x faster whenever both can run, consistently across batch 8-32 |
+| Does paged still have a purpose? | Yes — flat, predictable memory scaling. Legacy OOMs around batch 48-64 on a 16GB GPU; paged keeps running well past that with memory to spare |
+
 ## Open question / next step
 
-Push the benchmark to larger batch sizes and longer contexts to find the
-crossover point — where legacy either runs out of memory or its throughput
-advantage disappears because paged can sustain a larger batch that legacy
-can't fit in the same VRAM budget.
+Find the exact OOM threshold for legacy more precisely (binary search between
+32 and 48), and test whether paged's throughput lead over HuggingFace (currently
+0.41x) also improves at these larger batch sizes, the way legacy vs HF did.
